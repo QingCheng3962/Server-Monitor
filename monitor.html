@@ -212,6 +212,34 @@ button,input{font-family:inherit}
   .kv-grid{grid-template-columns:1fr}
 }
 </style>
+<link rel="stylesheet" href="/desktop.css">
+<style>
+/* 顶部主标签页：管理与状态面板 / 虚拟桌面 */
+.topbar-left{display:flex;align-items:center;min-width:0;flex:1}
+.tabs{display:inline-flex;align-items:center;gap:2px;margin-left:20px;padding:3px;border:1px solid var(--line);border-radius:999px;background:rgba(17,24,35,.72);flex:none}
+.tab{border:0;background:transparent;color:var(--muted);font-size:12.5px;line-height:1;padding:7px 14px;border-radius:999px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-family:inherit;transition:background .18s ease,color .18s ease}
+.tab:hover{color:var(--text)}
+.tab.active{background:rgba(94,234,212,.14);color:var(--accent);font-weight:600}
+.tab .ic{width:14px;height:14px}
+.tab:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* 虚拟桌面挂载容器 */
+.desktop-host{display:none;position:fixed;left:0;right:0;top:56px;bottom:0;z-index:15;background:#060a10}
+body.tab-desktop{overflow:hidden}
+body.tab-desktop .desktop-host{display:block}
+body.tab-desktop main.page,
+body.tab-desktop #toast{display:none}
+
+@media (max-width:820px){
+  .tabs{margin-left:12px}
+  .tab{padding:7px 11px}
+}
+@media (max-width:640px){
+  .tab .tab-label{display:none}
+  .tab{padding:8px}
+  .tabs{margin-left:8px}
+}
+</style>
 </head>
 <body>
 
@@ -238,12 +266,22 @@ button,input{font-family:inherit}
 
 <header class="topbar">
   <div class="topbar-inner">
-    <div class="brand">
-      <span class="brand-mark"><svg class="ic"><use href="#i-activity"/></svg></span>
-      <div class="brand-text">
-        <span class="brand-title">Server Monitor</span>
-        <span class="brand-sub" id="hostLine">—</span>
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-mark"><svg class="ic"><use href="#i-activity"/></svg></span>
+        <div class="brand-text">
+          <span class="brand-title">Server Monitor</span>
+          <span class="brand-sub" id="hostLine">—</span>
+        </div>
       </div>
+      <nav class="tabs" id="mainTabs" role="tablist" aria-label="功能切换">
+        <button type="button" class="tab active" data-tab="manage" role="tab" aria-selected="true" title="管理与状态面板">
+          <svg class="ic"><use href="#i-activity"/></svg><span class="tab-label">管理面板</span>
+        </button>
+        <button type="button" class="tab" data-tab="desktop" role="tab" aria-selected="false" title="虚拟桌面">
+          <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span class="tab-label">虚拟桌面</span>
+        </button>
+      </nav>
     </div>
     <div class="topbar-right">
       <span class="conn" id="connState"><i></i><span id="connText">连接中</span></span>
@@ -389,11 +427,13 @@ button,input{font-family:inherit}
           <label class="check"><input type="checkbox" id="fAuto" checked><span>随监测服务自动启动</span></label>
           <button type="submit" class="btn primary">保存并启动</button>
         </div>
-        <p class="hint">支持 .bat / .cmd / .ps1 / .py / .exe；保存后立即启动，工作目录为脚本所在目录。</p>
+        <p class="hint" id="appHint">支持 .bat / .cmd / .ps1 / .py / .exe；保存后立即启动，工作目录为脚本所在目录。</p>
       </form>
     </section>
   </div>
 </main>
+
+<div class="desktop-host" id="desktopHost"></div>
 
 <div id="toast" class="toast"></div>
 
@@ -408,7 +448,8 @@ button,input{font-family:inherit}
     pins: [],
     logState: { tunnel: { open:false, offset:0, busy:false }, apps: new Map() },
     cards: new Map(),
-    cpuHistory: []
+    cpuHistory: [],
+    platform: 'windows'
   };
 
   // ---------- utils ----------
@@ -531,11 +572,35 @@ button,input{font-family:inherit}
     }).join('');
   }
 
+  var PLATFORMS = {
+    windows: {
+      ph: 'C:\\ServerMonitor\\scripts\\start.bat',
+      hint: '支持 .bat / .cmd / .ps1 / .py / .exe；保存后立即启动，工作目录为脚本所在目录。'
+    },
+    macos: {
+      ph: '/opt/scripts/start.sh',
+      hint: '支持 .sh / .bash / .zsh / .command / .ps1 / .py；保存后立即启动，工作目录为脚本所在目录。'
+    },
+    linux: {
+      ph: '/opt/scripts/start.sh',
+      hint: '支持 .sh / .bash / .zsh / .command / .ps1 / .py；保存后立即启动，工作目录为脚本所在目录。'
+    }
+  };
+  function applyPlatform(platform){
+    state.platform = platform;
+    var cfg = PLATFORMS[platform] || PLATFORMS.linux;
+    var pathEl = $('#fPath');
+    if (pathEl && pathEl.placeholder !== cfg.ph) pathEl.placeholder = cfg.ph;
+    var hintEl = $('#appHint');
+    if (hintEl) hintEl.textContent = cfg.hint;
+  }
+
   function refreshStatus(){
     return api('/api/status').then(function(s){
       setConn(true);
       $('#hostLine').textContent = s.host;
       $('#osLine').textContent = s.os;
+      applyPlatform(s.platform || 'windows');
 
       // cpu
       var cpu = Math.max(0, Math.min(100, Number(s.cpu) || 0));
@@ -749,7 +814,8 @@ button,input{font-family:inherit}
   var PROTECTED = {};
   ['system', 'system idle process', 'registry', 'memory compression', 'secure system',
    'smss.exe', 'csrss.exe', 'wininit.exe', 'winlogon.exe', 'services.exe', 'lsass.exe',
-   'svchost.exe', 'dwm.exe', 'sshd.exe', 'fontdrvhost.exe', 'lsaiso.exe'
+   'svchost.exe', 'dwm.exe', 'sshd.exe', 'fontdrvhost.exe', 'lsaiso.exe',
+   'init', 'systemd', 'launchd', 'kernel_task', 'kthreadd', 'sshd', 'sshd-session'
   ].forEach(function(n){ PROTECTED[n] = true; });
   function renderPorts(){
     var q = ($('#portSearch').value || '').trim().toLowerCase();
@@ -1011,6 +1077,51 @@ button,input{font-family:inherit}
   setInterval(function(){ if (!document.hidden) refreshSsh(); }, 5000);
   setInterval(tickLogs, 900);
   window.addEventListener('resize', drawSpark);
+})();
+</script>
+<script src="/desktop.js"></script>
+<script>
+(function(){
+  'use strict';
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('#mainTabs .tab'));
+  var host = document.getElementById('desktopHost');
+  var body = document.body;
+  var started = false;
+  var current = 'manage';
+
+  function activate(name){
+    if (name !== 'desktop') name = 'manage';
+    if (name === current && (name !== 'desktop' || started)) {
+      // 重复点到当前标签：仍确保桌面已初始化
+      if (name === 'desktop' && window.Desktop) { try { window.Desktop.onShow(); } catch (e) {} }
+      return;
+    }
+    current = name;
+    var isDesk = name === 'desktop';
+    body.classList.toggle('tab-desktop', isDesk);
+    tabs.forEach(function(t){
+      var on = t.getAttribute('data-tab') === name;
+      t.classList.toggle('active', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    try { localStorage.setItem('sm_active_tab', name); } catch (e) {}
+
+    if (isDesk && !started && window.Desktop) {
+      try { window.Desktop.init(host); started = true; } catch (e) { /* ignore */ }
+    }
+    requestAnimationFrame(function(){
+      window.dispatchEvent(new Event('resize'));
+      if (isDesk && window.Desktop) { try { window.Desktop.onShow(); } catch (e) {} }
+    });
+  }
+
+  tabs.forEach(function(t){
+    t.addEventListener('click', function(){ activate(t.getAttribute('data-tab')); });
+  });
+
+  var saved = 'manage';
+  try { saved = localStorage.getItem('sm_active_tab') || 'manage'; } catch (e) {}
+  activate(saved === 'desktop' ? 'desktop' : 'manage');
 })();
 </script>
 </body>

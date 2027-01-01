@@ -5,3 +5,5 @@ apps.json
 state.json
 pins.json
 *.url
+dist/
+_e2e_shots/
