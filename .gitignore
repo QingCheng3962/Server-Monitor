@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+logs/
+apps.json
+state.json
+pins.json
+*.url
