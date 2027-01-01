@@ -30,8 +30,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
 import desktop_api
+import remote_desktop
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 if IS_WIN:
@@ -2225,7 +2226,7 @@ class Handler(BaseHTTPRequestHandler):
                 tid = m.group(1)
                 off = self._offset(qs)
                 return self._json({"ok": True, **log_chunk(os.path.join(LOG_DIR, "task_%s.log" % tid), off)})
-            if path == "/desktop.css" or path == "/desktop.js":
+            if path in ("/desktop.css", "/desktop.js", "/remote.css", "/remote.js"):
                 fn = os.path.join(BASE, path.lstrip("/"))
                 try:
                     with open(fn, "rb") as fh:
@@ -2234,6 +2235,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": False, "error": "not found"}, 404)
                 ctype = "text/css; charset=utf-8" if path.endswith(".css") else "application/javascript; charset=utf-8"
                 return self._send(data, ctype)
+            if path == "/api/remote":
+                refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true")
+                return self._json(remote_desktop.info(refresh=refresh))
             if path == "/api/files":
                 return self._json(desktop_api.files_list((qs.get("path") or [""])[0]))
             if path == "/api/file":
@@ -2269,6 +2273,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/ws/pty":
                 cwd = (qs.get("cwd") or [""])[0]
                 if not desktop_api.handle_ws_pty(self, cwd):
+                    return self._json({"ok": False, "error": "websocket upgrade required"}, 400)
+                return
+            if path == "/ws/remote":
+                if not remote_desktop.handle_ws_remote(self):
                     return self._json({"ok": False, "error": "websocket upgrade required"}, 400)
                 return
             return self._json({"ok": False, "error": "not found"}, 404)

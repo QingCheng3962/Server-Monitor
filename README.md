@@ -1,10 +1,11 @@
-# Server Monitor · 内网服务器状态监测面板 & Web 虚拟桌面
+# Server Monitor · 内网服务器状态监测面板 & Web 虚拟桌面 & 远程控制
 
 一个零第三方依赖（仅 Python 标准库）的内网服务器监控与管理面板，支持 **Windows / macOS / Linux**。
 启动后浏览器访问 `http://<内网 IP>:8899/`，即可在同一个页面中使用：
 
-- **管理面板**：系统状态、端口占用、SSH 信息、Cloudflare Tunnel、自定义服务与常用服务置顶；
-- **虚拟桌面**：在浏览器里模拟一套桌面环境，直接管理服务器上的文件、运行终端命令、监视进程与查看服务器信息。
+- **管理面板**：系统状态、端口占用、SSH 信息、Cloudflare Tunnel、自定义服务、定时任务与常用服务置顶；
+- **虚拟桌面**：在浏览器里模拟一套桌面环境，直接管理服务器上的文件、运行终端命令、监视进程与查看服务器信息；
+- **远程控制**：在浏览器内实时查看并操作服务器的真实桌面（屏幕画面 + 鼠标键盘注入），思路参考 [orange0cat/remote-desktop](https://github.com/orange0cat/remote-desktop)，改为纯 Web 的 WebSocket 画面流与输入注入。
 
 ## 功能
 
@@ -41,6 +42,24 @@
 - **设置**：深色 / 浅色主题、8 款界面主题色、6 款桌面壁纸、会话锁定与退出登录、恢复默认（保存在浏览器 `localStorage`）
 - **响应式布局**：窄屏与移动端自动调整窗口、任务栏与应用布局
 
+### 标签页三：远程控制（浏览器内远程桌面）
+
+- **实时画面**：服务端采集真实屏幕，经 WebSocket 推送到浏览器 canvas
+  - 画面无变化时不重发；浏览器逐帧确认（ACK）做流控；标签页隐藏时自动暂停采集
+  - 顶部实时显示分辨率、fps、码率、解码耗时
+  - 画质（35% / 50% / 65% / 80% / 100%）、帧率（4 / 8 / 12 / 20 fps）、多显示器时可切换屏幕
+  - 适应窗口 / 原始大小切换、全屏、断线自动重连（1.5s 起指数退避）
+  - 切到其它标签页自动断开并释放屏幕采集，返回时重新连接
+- **鼠标键盘控制**：默认「仅查看」，点击「启用控制」后才向远端发送输入；可随时「退出控制」
+  - 鼠标移动、左 / 中 / 右键、滚轮（含横向滚动）；画布坐标归一化，与窗口缩放无关
+  - 键盘：方向 / 功能键 / 组合键（Ctrl+C、Alt+Tab 等）、文本输入与中文输入法（隐藏输入代理收集 IME 提交文本），支持粘贴到远端、`Shift+点击` 等
+  - 双击以原生方式触发；控制时隐藏本地指针，画面中绘制远端鼠标指针；失焦 / 隐藏标签页自动释放按下的键
+- **各平台实现**
+  - Windows：屏幕采集 `GDI StretchBlt + GetDIBits`（纯 ctypes，附带绘制鼠标指针），PNG 编码使用标准库 `zlib`；输入注入 `SendInput`（含 Unicode 文本）；**无第三方依赖**
+  - macOS：优先 Pillow（`ImageGrab`，JPEG），否则 `screencapture`；输入注入 Quartz `CGEvent`（需在「系统设置 → 隐私与安全性 → 辅助功能」授权）
+  - Linux：优先 Pillow（`ImageGrab`），否则依次尝试 `grim`（Wayland）/ ImageMagick `import` / `scrot` / `gnome-screenshot`；输入注入 `xdotool`（X11）
+  - 缺少采集或注入能力时，页面会给出原因并降级为仅查看 / 不可用提示
+
 ## 运行
 
 要求：Python 3.8+，无第三方依赖。
@@ -61,20 +80,22 @@
 | `MONITOR_PORT` | `8899` | 监听端口 |
 
 启动后打开 `http://127.0.0.1:8899/` 或 `http://<本机内网IP>:8899/`。
-页面顶部可切换「管理面板」与「虚拟桌面」两个标签页，当前标签与登录态分别保存在 `localStorage` / `sessionStorage`。
+页面顶部可切换「管理面板」「虚拟桌面」「远程控制」三个标签页，当前标签、桌面登录态与远程控制偏好分别保存在 `localStorage` / `sessionStorage`。
 
 ### 各平台依赖说明
 
-- **Windows**：进程 / 网卡信息优先使用系统原生 API（`Toolhelp32`、`GetProcessTimes`、`K32GetProcessMemoryInfo`、`GetAdaptersAddresses`），必要时回退到 PowerShell；终端使用 ConPTY。
-- **macOS**：依赖系统自带的 `ps`、`lsof`、`top`、`df`、`sysctl`、`vm_stat`；实际使用 `python3`。
-- **Linux**：依赖 `ps`、`ss`（或 `netstat`）、`df`、`/proc`、`ip`（或 `ifconfig`）。
+- **Windows**：进程 / 网卡信息优先使用系统原生 API（`Toolhelp32`、`GetProcessTimes`、`K32GetProcessMemoryInfo`、`GetAdaptersAddresses`），必要时回退到 PowerShell；终端使用 ConPTY；远程控制使用原生 GDI + SendInput，无需安装任何第三方包。
+- **macOS**：依赖系统自带的 `ps`、`lsof`、`top`、`df`、`sysctl`、`vm_stat`；实际使用 `python3`。远程控制需要辅助功能授权；推荐 `pip3 install pillow` 以启用 JPEG 采集（否则使用 `screencapture`）。
+- **Linux**：依赖 `ps`、`ss`（或 `netstat`）、`df`、`/proc`、`ip`（或 `ifconfig`）；远程控制的输入注入需要 `xdotool`（`sudo apt install xdotool`），采集推荐 `pip3 install pillow`（或安装 ImageMagick / scrot / grim）。无图形会话时远程控制不可用，其余功能正常。
 
 ## 文件
 
-- `monitor.py`：主服务（HTTP 静态页面 + 管理面板 API + 桌面 API 路由 + WebSocket PTY 升级）
+- `monitor.py`：主服务（HTTP 静态页面 + 管理面板 API + 桌面 API 路由 + WebSocket PTY / 远程控制升级）
 - `desktop_api.py`：虚拟桌面后端（文件管理、进程枚举、服务器信息、PTY / ConPTY 终端）
-- `monitor.html`：管理面板页面 + 两个标签页的切换外壳
+- `remote_desktop.py`：远程控制后端（屏幕采集、PNG 编码、鼠标键盘注入、`/ws/remote` 会话与流控）
+- `monitor.html`：管理面板页面 + 三个标签页的切换外壳
 - `desktop.css` / `desktop.js`：虚拟桌面的样式与全部前端逻辑（独立命名空间，不改动管理面板）
+- `remote.css` / `remote.js`：远程控制标签页的样式与前端逻辑（画面渲染、输入采集、工具条、重连）
 - `start.bat` / `start.command` / `start.sh`：各平台启动脚本
 - `README.md`：本说明
 
@@ -82,12 +103,20 @@
 
 ## 安全提示
 
-- 面板本身**没有登录鉴权**，虚拟桌面还可以读写服务器文件并执行 Shell 命令；
-  请仅在内网使用，不要直接暴露到公网；确需公网访问请套反向代理并自行增加鉴权（如 Basic Auth / VPN / Cloudflare Access）。
+- 面板本身**没有登录鉴权**，虚拟桌面还可以读写服务器文件并执行 Shell 命令，远程控制更能直接操作服务器的鼠标键盘；
+  请仅在内网使用，不要直接暴露到公网；确需公网访问请套反向代理并自行增加鉴权（如 Basic Auth / VPN / Cloudflare Access），并谨慎开启远程控制。
+- 远程控制默认处于「仅查看」模式，需要手动点击「启用控制」才会发送鼠标键盘事件；切走标签页会立即断开连接。
 - 默认监听 `0.0.0.0`；如只允许本机使用，请设置 `MONITOR_HOST=127.0.0.1`。
 - 应用启动脚本路径、Cloudflare Tunnel 等常量在 `monitor.py` 中有示例默认值，请按自己的环境修改（如 `TUNNEL_EXE`、`TUNNEL_TOKEN`）。
 
 ## 更新记录
+
+### v0.4.0
+
+- 新增「远程控制」标签页：浏览器内实时查看并操作服务器真实桌面（屏幕画面 WebSocket 流 + 鼠标键盘输入注入）
+- 新增 `remote_desktop.py`（/ `remote.css` / `remote.js`）：GDI 采集与 PNG 编码、SendInput / Quartz / xdotool 注入、多屏切换、画质与帧率调节、ACK 流控、断线重连
+- Windows 下远程控制零第三方依赖，并绘制远端鼠标指针；macOS / Linux 支持 Pillow 与系统截图工具回退
+- 窄屏顶栏适配第三个标签页与远程控制工具条
 
 ### v0.3.1
 
@@ -112,9 +141,9 @@ GitHub Releases 按平台分级打包：
 
 | 包名 | 适用平台 | 启动方式 |
 | --- | --- | --- |
-| `ServerMonitor-v0.3.0-windows.zip` | Windows 10 / 11（Python 3.8+） | 双击 `start.bat` |
-| `ServerMonitor-v0.3.0-macos.zip` | macOS 12+（Python 3.8+） | 双击 `start.command` |
-| `ServerMonitor-v0.3.0-linux.zip` | 主流 Linux 发行版（Python 3.8+） | `./start.sh` |
+| `ServerMonitor-v0.4.0-windows.zip` | Windows 10 / 11（Python 3.8+） | 双击 `start.bat` |
+| `ServerMonitor-v0.4.0-macos.zip` | macOS 12+（Python 3.8+） | 双击 `start.command` |
+| `ServerMonitor-v0.4.0-linux.zip` | 主流 Linux 发行版（Python 3.8+） | `./start.sh` |
 
 每个包都包含可运行的全部源码；Release 附件另提供 `SHA256SUMS.txt` 校验和，也可以直接克隆仓库运行。
-（以上为 v0.3.0 Release 的发布包；v0.3.1 的「定时任务 + SQLite 持久化」改动位于仓库 `main`，可直接克隆运行或升级现有部署的 `monitor.py` / `monitor.html` 等文件。）
+各平台「远程控制」的可选依赖见上文「各平台依赖说明」：Windows 开箱即用；macOS / Linux 建议安装 Pillow，Linux 还需 `xdotool`。
