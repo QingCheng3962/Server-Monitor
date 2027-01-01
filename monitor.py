@@ -19,6 +19,7 @@ import platform
 import re
 import shutil
 import signal
+import sqlite3
 import socket
 import subprocess
 import sys
@@ -30,7 +31,7 @@ from urllib.parse import urlparse, parse_qs, quote
 
 import desktop_api
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 if IS_WIN:
@@ -52,6 +53,8 @@ LOG_DIR = os.path.join(BASE, "logs")
 APPS_FILE = os.path.join(BASE, "apps.json")
 STATE_FILE = os.path.join(BASE, "state.json")
 PINS_FILE = os.path.join(BASE, "pins.json")
+DB_FILE = os.path.join(BASE, "monitor.db")
+# 旧版 JSON 持久化文件：仅用于首次启动时迁移进 monitor.db，迁移后改名为 *.migrated
 HTML_FILE = os.path.join(BASE, "monitor.html")
 os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -84,6 +87,10 @@ logging.basicConfig(
 LOCK = threading.RLock()
 APPS = []
 PINS = []
+TASKS = []             # 定时任务：[{id,name,schedule,path,args,enabled,last_run,last_exit,last_dur,last_msg}]
+TASKS_RUNNING = set()  # 正在执行的定时任务 id
+TASK_FIRE = {}         # task_id -> 上次触发的分钟键（防同一分钟重复触发）
+TASK_TIMEOUT = 300     # 单次任务最长运行秒数
 RUNTIME = {}   # app_id -> {"proc": Popen|None, "pid": int|None, "started_at": str, "exit": int|None, "ended_at": str}
 TUN = {"proc": None, "pid": None, "started_at": "", "exit": None, "ended_at": ""}
 
@@ -141,19 +148,260 @@ def load_json(path, default):
         return default
 
 
-def write_json(path, obj):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+# ----------------------------------------------------------------------------
+# 持久化：SQLite（monitor.db）
+#   pins          置顶的端口
+#   apps          快捷启动项
+#   runtime_state 上次运行中的 pid（重启后接管）
+#   tasks         定时任务
+# ----------------------------------------------------------------------------
+DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pins (
+    port       INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+CREATE TABLE IF NOT EXISTS apps (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL DEFAULT '',
+    path       TEXT NOT NULL,
+    args       TEXT NOT NULL DEFAULT '',
+    autostart  INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+CREATE TABLE IF NOT EXISTS runtime_state (
+    app_id     TEXT PRIMARY KEY,
+    pid        INTEGER NOT NULL,
+    started_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL DEFAULT '',
+    schedule   TEXT NOT NULL DEFAULT '',
+    path       TEXT NOT NULL DEFAULT '',
+    args       TEXT NOT NULL DEFAULT '',
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    last_run   TEXT NOT NULL DEFAULT '',
+    last_exit  INTEGER,
+    last_dur   REAL,
+    last_msg   TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
+"""
+
+
+def _db():
+    conn = sqlite3.connect(DB_FILE, timeout=15)
+    conn.execute("PRAGMA busy_timeout=8000")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _archive_legacy(path):
+    """旧 JSON 迁移完成后改名归档，避免下次重复导入。"""
+    try:
+        os.replace(path, path + ".migrated")
+    except OSError:
+        logging.exception("archive legacy file failed: %s", path)
+
+
+def _migrate_legacy_json():
+    """首次启用 DB 时，把旧版 pins.json / apps.json / state.json 导入。"""
+    conn = _db()
+    try:
+        counts = {
+            "pins": conn.execute("SELECT COUNT(*) FROM pins").fetchone()[0],
+            "apps": conn.execute("SELECT COUNT(*) FROM apps").fetchone()[0],
+            "state": conn.execute("SELECT COUNT(*) FROM runtime_state").fetchone()[0],
+        }
+    finally:
+        conn.close()
+    migrated = []
+
+    if counts["pins"] == 0 and os.path.isfile(PINS_FILE):
+        raw = load_json(PINS_FILE, [])
+        ports = []
+        if isinstance(raw, list):
+            for p in raw:
+                try:
+                    p = int(p)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= p <= 65535 and p not in ports:
+                    ports.append(p)
+        if ports:
+            conn = _db()
+            try:
+                with conn:
+                    conn.executemany("INSERT OR IGNORE INTO pins(port) VALUES (?)", [(p,) for p in ports])
+            finally:
+                conn.close()
+            migrated.append("pins.json(%d)" % len(ports))
+        _archive_legacy(PINS_FILE)
+
+    if counts["apps"] == 0 and os.path.isfile(APPS_FILE):
+        raw = load_json(APPS_FILE, [])
+        apps = []
+        if isinstance(raw, list):
+            for a in raw:
+                if not isinstance(a, dict):
+                    continue
+                aid = str(a.get("id") or "").strip()
+                path = str(a.get("path") or "").strip()
+                if not aid or not path:
+                    continue
+                apps.append((
+                    aid,
+                    str(a.get("name") or ""),
+                    path,
+                    str(a.get("args") or ""),
+                    1 if a.get("autostart") else 0,
+                ))
+        if apps:
+            conn = _db()
+            try:
+                with conn:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO apps(id,name,path,args,autostart) VALUES (?,?,?,?,?)",
+                        apps,
+                    )
+            finally:
+                conn.close()
+            migrated.append("apps.json(%d)" % len(apps))
+        _archive_legacy(APPS_FILE)
+
+    if counts["state"] == 0 and os.path.isfile(STATE_FILE):
+        raw = load_json(STATE_FILE, {})
+        rows = []
+        if isinstance(raw, dict):
+            for aid, info in raw.items():
+                if not isinstance(info, dict):
+                    continue
+                try:
+                    pid = int(info.get("pid"))
+                except (TypeError, ValueError):
+                    continue
+                if pid > 0:
+                    rows.append((str(aid), pid, str(info.get("started_at") or "")))
+        if rows:
+            conn = _db()
+            try:
+                with conn:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO runtime_state(app_id,pid,started_at) VALUES (?,?,?)",
+                        rows,
+                    )
+            finally:
+                conn.close()
+            migrated.append("state.json(%d)" % len(rows))
+        _archive_legacy(STATE_FILE)
+
+    if migrated:
+        conn = _db()
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO meta(key,value) VALUES ('legacy_migrated_at', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (now_str(),),
+                )
+        finally:
+            conn.close()
+        logging.info("migrated legacy json -> monitor.db: %s", ", ".join(migrated))
+
+
+def db_init():
+    conn = _db()
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.executescript(DB_SCHEMA)
+        conn.commit()
+    finally:
+        conn.close()
+    _migrate_legacy_json()
+
+
+def db_load():
+    """读取 pins / apps / runtime_state。"""
+    pins, apps, st = [], [], {}
+    conn = _db()
+    try:
+        for row in conn.execute("SELECT port FROM pins ORDER BY rowid"):
+            p = int(row["port"])
+            if 1 <= p <= 65535 and p not in pins:
+                pins.append(p)
+        for row in conn.execute("SELECT id,name,path,args,autostart FROM apps ORDER BY rowid"):
+            aid = row["id"]
+            path = row["path"]
+            if aid and path:
+                apps.append({
+                    "id": aid,
+                    "name": row["name"] or "",
+                    "path": path,
+                    "args": row["args"] or "",
+                    "autostart": bool(row["autostart"]),
+                })
+        for row in conn.execute("SELECT app_id,pid,started_at FROM runtime_state"):
+            if row["app_id"] and row["pid"]:
+                st[row["app_id"]] = {"pid": int(row["pid"]), "started_at": row["started_at"] or ""}
+    finally:
+        conn.close()
+    return apps, pins, st
 
 
 def save_apps():
-    write_json(APPS_FILE, APPS)
+    with LOCK:
+        apps = [dict(a) for a in APPS]
+    conn = _db()
+    try:
+        with conn:
+            ids = []
+            for a in apps:
+                aid = str(a.get("id") or "").strip()
+                if not aid:
+                    continue
+                ids.append(aid)
+                conn.execute(
+                    "INSERT INTO apps(id,name,path,args,autostart) VALUES (?,?,?,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET name=excluded.name, path=excluded.path, "
+                    "args=excluded.args, autostart=excluded.autostart",
+                    (
+                        aid,
+                        str(a.get("name") or ""),
+                        str(a.get("path") or ""),
+                        str(a.get("args") or ""),
+                        1 if a.get("autostart") else 0,
+                    ),
+                )
+            if ids:
+                marks = ",".join("?" * len(ids))
+                conn.execute("DELETE FROM apps WHERE id NOT IN (%s)" % marks, ids)
+                conn.execute("DELETE FROM runtime_state WHERE app_id NOT IN (%s)" % marks, ids)
+            else:
+                conn.execute("DELETE FROM apps")
+                conn.execute("DELETE FROM runtime_state")
+    finally:
+        conn.close()
 
 
 def save_pins():
-    write_json(PINS_FILE, PINS)
+    with LOCK:
+        ports = [int(p) for p in PINS]
+    conn = _db()
+    try:
+        with conn:
+            conn.executemany("INSERT OR IGNORE INTO pins(port) VALUES (?)", [(p,) for p in ports])
+            if ports:
+                marks = ",".join("?" * len(ports))
+                conn.execute("DELETE FROM pins WHERE port NOT IN (%s)" % marks, ports)
+            else:
+                conn.execute("DELETE FROM pins")
+    finally:
+        conn.close()
 
 
 # ----------------------------------------------------------------------------
@@ -304,9 +552,18 @@ def save_state():
     for aid, rt in RUNTIME.items():
         pid = rt.get("pid")
         if pid:
-            st[aid] = {"pid": pid, "started_at": rt.get("started_at", "")}
+            st[aid] = {"pid": int(pid), "started_at": rt.get("started_at", "")}
     try:
-        write_json(STATE_FILE, st)
+        conn = _db()
+        try:
+            with conn:
+                conn.execute("DELETE FROM runtime_state")
+                conn.executemany(
+                    "INSERT INTO runtime_state(app_id,pid,started_at) VALUES (?,?,?)",
+                    [(aid, v["pid"], v.get("started_at", "")) for aid, v in st.items()],
+                )
+        finally:
+            conn.close()
     except Exception:
         logging.exception("save_state failed")
 
@@ -1389,27 +1646,442 @@ def restart_tunnel():
 
 
 # ----------------------------------------------------------------------------
+# 定时任务：cron 解析 + 调度 + 执行
+# ----------------------------------------------------------------------------
+def _parse_cron_field(field, lo, hi):
+    values = set()
+    for part in str(field).split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError("cron 字段为空")
+        step = 1
+        if "/" in part:
+            rng, step_s = part.split("/", 1)
+            step_s = step_s.strip()
+            if not step_s.isdigit() or int(step_s) <= 0:
+                raise ValueError("步长无效：%s" % field)
+            step = int(step_s)
+            rng = rng.strip()
+        else:
+            rng = part
+        if rng == "*":
+            start, end = lo, hi
+        elif "-" in rng:
+            a, b = rng.split("-", 1)
+            a, b = a.strip(), b.strip()
+            if not (a.isdigit() and b.isdigit()):
+                raise ValueError("范围无效：%s" % field)
+            start, end = int(a), int(b)
+        else:
+            if not rng.isdigit():
+                raise ValueError("数值无效：%s" % field)
+            v = int(rng)
+            if step > 1:
+                start, end = v, hi
+            else:
+                start = end = v
+        if start < lo or end > hi or start > end:
+            raise ValueError("超出范围 %d-%d：%s" % (lo, hi, field))
+        values.update(range(start, end + 1, step))
+    return values
+
+
+def parse_schedule(expr):
+    """解析调度表达式：5 段 cron（分 时 日 月 周），或 HH:MM / */N 简写。"""
+    text = str(expr or "").strip()
+    if not text:
+        raise ValueError("调度表达式不能为空")
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if m:
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if hh > 23 or mm > 59:
+            raise ValueError("时间无效：%s" % text)
+        text = "%d %d * * *" % (mm, hh)
+    else:
+        m = re.fullmatch(r"\*/(\d{1,3})", text)
+        if m:
+            n = int(m.group(1))
+            if n <= 0 or n > 59:
+                raise ValueError("间隔需在 1-59 分钟：%s" % text)
+            text = "*/%d * * * *" % n
+    parts = text.split()
+    if len(parts) != 5:
+        raise ValueError("需为 5 段 cron（分 时 日 月 周），或 HH:MM / */N")
+    parsed = {
+        "minute": _parse_cron_field(parts[0], 0, 59),
+        "hour": _parse_cron_field(parts[1], 0, 23),
+        "dom": _parse_cron_field(parts[2], 1, 31),
+        "month": _parse_cron_field(parts[3], 1, 12),
+        "dow": _parse_cron_field(parts[4], 0, 7),
+        "dom_star": parts[2].strip() == "*",
+        "dow_star": parts[4].strip() == "*",
+        "expr": text,
+    }
+    if 7 in parsed["dow"]:
+        parsed["dow"].discard(7)
+        parsed["dow"].add(0)
+    return parsed
+
+
+def _cron_day_ok(parsed, tm):
+    dow = (tm.tm_wday + 1) % 7  # Python 周一=0 -> cron 周日=0
+    dom_ok = tm.tm_mday in parsed["dom"]
+    dow_ok = dow in parsed["dow"]
+    if parsed["dom_star"] and parsed["dow_star"]:
+        return True
+    if parsed["dom_star"]:
+        return dow_ok
+    if parsed["dow_star"]:
+        return dom_ok
+    return dom_ok or dow_ok
+
+
+def cron_match(parsed, tm):
+    return (tm.tm_mon in parsed["month"] and tm.tm_hour in parsed["hour"]
+            and tm.tm_min in parsed["minute"] and _cron_day_ok(parsed, tm))
+
+
+def cron_next(parsed, start_ts=None):
+    """返回下一次触发时间 'YYYY-MM-DD HH:MM'，一年内无匹配返回空串。"""
+    t = time.time() if start_ts is None else start_ts
+    t = (int(t) // 60 + 1) * 60
+    limit = t + 366 * 86400
+    while t <= limit:
+        tm = time.localtime(t)
+        if tm.tm_mon not in parsed["month"]:
+            t = int(time.mktime((tm.tm_year, tm.tm_mon + 1, 1, 0, 0, 0, 0, 0, -1)))
+            continue
+        if not _cron_day_ok(parsed, tm):
+            t = int(time.mktime((tm.tm_year, tm.tm_mon, tm.tm_mday + 1, 0, 0, 0, 0, 0, -1)))
+            continue
+        if tm.tm_hour not in parsed["hour"]:
+            t = int(time.mktime((tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour + 1, 0, 0, 0, 0, -1)))
+            continue
+        if tm.tm_min in parsed["minute"]:
+            return time.strftime("%Y-%m-%d %H:%M", tm)
+        t += 60
+    return ""
+
+
+def db_load_tasks():
+    tasks = []
+    conn = _db()
+    try:
+        for row in conn.execute(
+            "SELECT id,name,schedule,path,args,enabled,last_run,last_exit,last_dur,last_msg "
+            "FROM tasks ORDER BY rowid"
+        ):
+            tasks.append({
+                "id": row["id"],
+                "name": row["name"] or "",
+                "schedule": row["schedule"] or "",
+                "path": row["path"] or "",
+                "args": row["args"] or "",
+                "enabled": bool(row["enabled"]),
+                "last_run": row["last_run"] or "",
+                "last_exit": row["last_exit"],
+                "last_dur": row["last_dur"],
+                "last_msg": row["last_msg"] or "",
+            })
+    finally:
+        conn.close()
+    return tasks
+
+
+def db_save_task(t):
+    conn = _db()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO tasks(id,name,schedule,path,args,enabled,last_run,last_exit,last_dur,last_msg) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET name=excluded.name, schedule=excluded.schedule, "
+                "path=excluded.path, args=excluded.args, enabled=excluded.enabled, "
+                "last_run=excluded.last_run, last_exit=excluded.last_exit, "
+                "last_dur=excluded.last_dur, last_msg=excluded.last_msg",
+                (
+                    t["id"], t.get("name", ""), t.get("schedule", ""), t.get("path", ""),
+                    t.get("args", ""), 1 if t.get("enabled", True) else 0,
+                    t.get("last_run", ""), t.get("last_exit"), t.get("last_dur"),
+                    t.get("last_msg", ""),
+                ),
+            )
+    finally:
+        conn.close()
+
+
+def db_delete_task(tid):
+    conn = _db()
+    try:
+        with conn:
+            conn.execute("DELETE FROM tasks WHERE id=?", (tid,))
+    finally:
+        conn.close()
+
+
+def _find_task(tid):
+    for t in TASKS:
+        if t["id"] == tid:
+            return t
+    return None
+
+
+_nr_cache = {}
+
+
+def task_next_run(t):
+    if not t.get("enabled"):
+        return ""
+    expr = t.get("schedule", "")
+    cached = _nr_cache.get(t["id"])
+    now_min = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+    if cached and cached[0] == expr and cached[1] and cached[1] >= now_min:
+        return cached[1]
+    try:
+        nr = cron_next(parse_schedule(expr))
+    except Exception:
+        nr = ""
+    _nr_cache[t["id"]] = (expr, nr)
+    return nr
+
+
+def task_view(t):
+    v = dict(t)
+    v["running"] = t["id"] in TASKS_RUNNING
+    v["next_run"] = task_next_run(t)
+    try:
+        parse_schedule(t.get("schedule", ""))
+        v["valid"] = True
+    except Exception:
+        v["valid"] = False
+    return v
+
+
+def _task_validate(t):
+    if not t.get("schedule"):
+        return "请填写调度表达式"
+    try:
+        parse_schedule(t["schedule"])
+    except ValueError as exc:
+        return "调度表达式无效：%s" % exc
+    path = os.path.expandvars(t.get("path") or "")
+    if not path:
+        return "请填写脚本路径"
+    if not os.path.isabs(path):
+        return "请填写完整的绝对路径（例如 C:\\scripts\\backup.bat）"
+    path = os.path.normpath(path)
+    if not os.path.isfile(path):
+        return "文件不存在：%s" % path
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in ALLOWED_EXT:
+        return "不支持的脚本类型 %s，仅支持 %s" % (ext or "(无扩展名)", " / ".join(sorted(ALLOWED_EXT)))
+    t["path"] = path
+    if not t.get("name"):
+        t["name"] = os.path.splitext(os.path.basename(path))[0][:60]
+    return ""
+
+
+def _task_from_body(body, base=None):
+    out = dict(base) if base else {
+        "name": "", "schedule": "", "path": "", "args": "", "enabled": True,
+        "last_run": "", "last_exit": None, "last_dur": None, "last_msg": "",
+    }
+    if "name" in body:
+        out["name"] = str(body.get("name") or "").strip()[:60]
+    if "schedule" in body:
+        out["schedule"] = str(body.get("schedule") or "").strip()[:80]
+    if "path" in body:
+        out["path"] = str(body.get("path") or "").strip().strip('"').strip("'")
+    if "args" in body:
+        out["args"] = str(body.get("args") or "").strip()[:200]
+    if "enabled" in body:
+        out["enabled"] = bool(body.get("enabled"))
+    return out
+
+
+def create_task(body):
+    with LOCK:
+        t = _task_from_body(body)
+        err = _task_validate(t)
+        if err:
+            return False, err, None
+        t["id"] = uuid.uuid4().hex[:8]
+        TASKS.append(t)
+        db_save_task(t)
+    logging.info("create task [%s] schedule=%s path=%s", t["name"], t["schedule"], t["path"])
+    return True, "已添加定时任务", task_view(t)
+
+
+def update_task(tid, body):
+    with LOCK:
+        old = _find_task(tid)
+        if not old:
+            return False, "找不到该定时任务", None
+        t = _task_from_body(body, base=dict(old))
+        err = _task_validate(t)
+        if err:
+            return False, err, None
+        old.update(t)
+        db_save_task(old)
+        _nr_cache.pop(tid, None)
+    logging.info("update task [%s] schedule=%s enabled=%s", old["name"], old["schedule"], old["enabled"])
+    return True, "已保存修改", task_view(old)
+
+
+def delete_task(tid):
+    with LOCK:
+        old = _find_task(tid)
+        if not old:
+            return False, "找不到该定时任务"
+        TASKS.remove(old)
+        TASK_FIRE.pop(tid, None)
+        _nr_cache.pop(tid, None)
+        db_delete_task(tid)
+    try:
+        logfile = os.path.join(LOG_DIR, "task_%s.log" % tid)
+        if os.path.exists(logfile):
+            os.remove(logfile)
+    except OSError:
+        pass
+    logging.info("delete task [%s]", old.get("name"))
+    return True, "已删除"
+
+
+def run_task(tid, trigger="manual"):
+    """同步执行一次任务并记录结果；同一任务同时只允许一个实例。"""
+    with LOCK:
+        t = _find_task(tid)
+        if not t:
+            return False, "找不到该定时任务", None
+        if tid in TASKS_RUNNING:
+            return False, "任务正在运行中", task_view(t)
+        if not os.path.isfile(t["path"]):
+            return False, "脚本不存在：%s" % t["path"], task_view(t)
+        TASKS_RUNNING.add(tid)
+        tcopy = dict(t)
+    started_at = now_str()
+    t0 = time.time()
+    logfile = os.path.join(LOG_DIR, "task_%s.log" % tid)
+    rc = None
+    msg = "已执行"
+    try:
+        try:
+            if os.path.exists(logfile) and os.path.getsize(logfile) > 3 * 1024 * 1024:
+                old = logfile + ".old"
+                if os.path.exists(old):
+                    os.remove(old)
+                os.replace(logfile, old)
+        except OSError:
+            pass
+        header = "\n===== %s %s 启动 =====\n" % (started_at, "定时触发" if trigger == "schedule" else "手动运行")
+        try:
+            with open(logfile, "ab") as fh:
+                fh.write(header.encode("utf-8"))
+        except OSError:
+            pass
+        cmd = _build_cmd(tcopy)
+        fh = None
+        try:
+            fh = open(logfile, "ab", buffering=0)
+        except OSError as exc:
+            msg = "无法写入日志：%s" % exc
+        if fh is not None:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=os.path.dirname(tcopy["path"]) or BASE,
+                    stdin=subprocess.DEVNULL,
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    **({"creationflags": CREATE_NO_WINDOW} if IS_WIN else {"start_new_session": True}),
+                )
+            except OSError as exc:
+                msg = "启动失败：%s" % exc
+            else:
+                try:
+                    rc = proc.wait(timeout=TASK_TIMEOUT)
+                    msg = "执行成功" if rc == 0 else ("退出代码 %s" % rc)
+                except subprocess.TimeoutExpired:
+                    kill_tree(proc.pid)
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    rc = None
+                    msg = "运行超过 %d 秒，已强制终止" % TASK_TIMEOUT
+            finally:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+    except Exception as exc:  # noqa: BLE001
+        rc = None
+        msg = "执行异常：%s" % exc
+        logging.exception("run task failed [%s]", tcopy.get("name"))
+    finally:
+        dur = round(time.time() - t0, 2)
+        ended = now_str()
+        try:
+            with open(logfile, "ab") as fh2:
+                fh2.write(("\n===== %s 结束 · %s · 用时 %.2fs =====\n" % (ended, msg, dur)).encode("utf-8"))
+        except OSError:
+            pass
+        with LOCK:
+            TASKS_RUNNING.discard(tid)
+            cur = _find_task(tid)
+            if cur:
+                cur["last_run"] = started_at
+                cur["last_exit"] = rc
+                cur["last_dur"] = dur
+                cur["last_msg"] = msg
+                try:
+                    db_save_task(cur)
+                except Exception:
+                    logging.exception("save task result failed")
+        logging.info("task [%s] trigger=%s rc=%s dur=%.2fs msg=%s", tcopy.get("name"), trigger, rc, dur, msg)
+    with LOCK:
+        cur = _find_task(tid)
+        view = task_view(cur) if cur else None
+    return True, msg, view
+
+
+def _scheduler_loop():
+    logging.info("task scheduler started")
+    while True:
+        try:
+            tm = time.localtime()
+            key = time.strftime("%Y%m%d%H%M", tm)
+            with LOCK:
+                snapshot = [dict(t) for t in TASKS]
+            fire = []
+            for t in snapshot:
+                if not t.get("enabled"):
+                    continue
+                if TASK_FIRE.get(t["id"]) == key:
+                    continue
+                try:
+                    parsed = parse_schedule(t["schedule"])
+                except Exception:
+                    continue
+                if cron_match(parsed, tm):
+                    TASK_FIRE[t["id"]] = key
+                    fire.append(t["id"])
+            for tid in fire:
+                threading.Thread(target=run_task, args=(tid, "schedule"), daemon=True,
+                                 name="task-%s" % tid).start()
+        except Exception:  # noqa: BLE001
+            logging.exception("scheduler loop error")
+        time.sleep(5)
+
+
+# ----------------------------------------------------------------------------
 # 启动初始化：接管上次运行的进程 + 自启动项
 # ----------------------------------------------------------------------------
 def init_apps():
-    global APPS, PINS
-    APPS = load_json(APPS_FILE, [])
-    if not isinstance(APPS, list):
-        APPS = []
-    APPS = [a for a in APPS if isinstance(a, dict) and a.get("id") and a.get("path")]
-    PINS = []
-    raw_pins = load_json(PINS_FILE, [])
-    if isinstance(raw_pins, list):
-        for p in raw_pins:
-            try:
-                p = int(p)
-            except (TypeError, ValueError):
-                continue
-            if 1 <= p <= 65535 and p not in PINS:
-                PINS.append(p)
-    st = load_json(STATE_FILE, {})
-    if not isinstance(st, dict):
-        st = {}
+    global APPS, PINS, TASKS
+    db_init()
+    APPS, PINS, st = db_load()
+    TASKS = db_load_tasks()
     pm = proc_map(force=True)
     for app in APPS:
         info = st.get(app["id"])
@@ -1544,6 +2216,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/tunnel/log":
                 off = self._offset(qs)
                 return self._json({"ok": True, **log_chunk(os.path.join(LOG_DIR, "tunnel.log"), off)})
+            if path == "/api/tasks":
+                with LOCK:
+                    tasks = [task_view(t) for t in TASKS]
+                return self._json({"ok": True, "tasks": tasks})
+            m = re.fullmatch(r"/api/tasks/([0-9a-f]{4,32})/log", path)
+            if m:
+                tid = m.group(1)
+                off = self._offset(qs)
+                return self._json({"ok": True, **log_chunk(os.path.join(LOG_DIR, "task_%s.log" % tid), off)})
             if path == "/desktop.css" or path == "/desktop.js":
                 fn = os.path.join(BASE, path.lstrip("/"))
                 try:
@@ -1684,9 +2365,37 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK:
                     st = tunnel_state(proc_map(force=True))
                 return self._json({"ok": ok, "message": msg, "tunnel": st}, 200 if ok else 400)
+            if path == "/api/tasks":
+                ok, msg, task = create_task(body)
+                if not ok:
+                    return self._json({"ok": False, "error": msg}, 400)
+                return self._json({"ok": True, "message": msg, "task": task})
+            m = re.fullmatch(r"/api/tasks/([0-9a-f]{4,32})/run", path)
+            if m:
+                ok, msg, task = run_task(m.group(1), "manual")
+                if not ok:
+                    return self._json({"ok": False, "error": msg, "task": task}, 400)
+                return self._json({"ok": True, "message": msg, "task": task})
             return self._json({"ok": False, "error": "not found"}, 404)
         except Exception as exc:
             logging.exception("POST %s failed", path)
+            return self._json({"ok": False, "error": str(exc)}, 500)
+
+    # ------------------------------ PUT ------------------------------
+    def do_PUT(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        body = self._body()
+        try:
+            m = re.fullmatch(r"/api/tasks/([0-9a-f]{4,32})", path)
+            if m:
+                ok, msg, task = update_task(m.group(1), body)
+                if not ok:
+                    return self._json({"ok": False, "error": msg}, 400)
+                return self._json({"ok": True, "message": msg, "task": task})
+            return self._json({"ok": False, "error": "not found"}, 404)
+        except Exception as exc:
+            logging.exception("PUT %s failed", path)
             return self._json({"ok": False, "error": str(exc)}, 500)
 
     # ------------------------------ DELETE ------------------------------
@@ -1698,6 +2407,12 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 ok, msg = delete_app(m.group(1))
                 return self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+            m = re.fullmatch(r"/api/tasks/([0-9a-f]{4,32})", path)
+            if m:
+                ok, msg = delete_task(m.group(1))
+                if not ok:
+                    return self._json({"ok": False, "error": msg}, 400)
+                return self._json({"ok": True, "message": msg})
             return self._json({"ok": False, "error": "not found"}, 404)
         except Exception as exc:
             logging.exception("DELETE %s failed", path)
@@ -1707,6 +2422,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     init_apps()
     threading.Thread(target=_cpu_loop, daemon=True, name="cpu-sampler").start()
+    threading.Thread(target=_scheduler_loop, daemon=True, name="task-scheduler").start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
     logging.info("Server Monitor listening on http://%s:%s", HOST, PORT)

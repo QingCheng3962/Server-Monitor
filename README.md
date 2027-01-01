@@ -15,7 +15,9 @@
 - **SSH 信息**：只读展示 sshd 监听端口、会话与关键配置
 - **Cloudflare Tunnel**：一键启动 / 停止 / 重启并查看日志
 - **自定义服务**：填写脚本/程序的绝对路径保存后自动启动，转发日志，支持启动 / 停止 / 重启 / 删除
+- **定时任务**：5 段 cron（分 时 日 月 周）或 `HH:MM` / `*/N` 简写，按计划自动执行脚本；支持立即运行、启用 / 停用、编辑、查看任务日志（单次最长 300 秒）
 - **常用服务置顶（pins）**：将常用端口或服务固定到面板顶部，方便快速操作
+- 置顶端口、自定义服务、运行状态与定时任务持久化在 SQLite 数据库 `monitor.db`（WAL 模式），首次启动会自动迁移旧版 JSON 数据
 
 ### 标签页二：虚拟桌面
 
@@ -76,7 +78,7 @@
 - `start.bat` / `start.command` / `start.sh`：各平台启动脚本
 - `README.md`：本说明
 
-运行时会自动生成 `logs/`（日志）、`apps.json`（自定义服务）、`state.json`、`pins.json`（置顶）等数据文件，均已在 `.gitignore` 中忽略。
+运行时会自动生成 `logs/`（日志）、`monitor.db`（SQLite：置顶端口 / 自定义服务 / 运行状态 / 定时任务）、`*.migrated`（旧版 JSON 迁移归档）等数据文件，均已在 `.gitignore` 中忽略。
 
 ## 安全提示
 
@@ -86,6 +88,12 @@
 - 应用启动脚本路径、Cloudflare Tunnel 等常量在 `monitor.py` 中有示例默认值，请按自己的环境修改（如 `TUNNEL_EXE`、`TUNNEL_TOKEN`）。
 
 ## 更新记录
+
+### v0.3.1
+
+- 新增「定时任务」：cron / `HH:MM` / `*/N` 调度、后台调度线程、手动运行、启用停用、日志查看
+- 持久化改用 SQLite（`monitor.db`：pins / apps / runtime_state / tasks / meta），首次启动自动迁移旧版 JSON 并归档为 `*.migrated`
+- 修复窄屏下管理面板端口表格撑宽页面的横向溢出问题
 
 ### v0.3.0
 
@@ -109,3 +117,4 @@ GitHub Releases 按平台分级打包：
 | `ServerMonitor-v0.3.0-linux.zip` | 主流 Linux 发行版（Python 3.8+） | `./start.sh` |
 
 每个包都包含可运行的全部源码；Release 附件另提供 `SHA256SUMS.txt` 校验和，也可以直接克隆仓库运行。
+（以上为 v0.3.0 Release 的发布包；v0.3.1 的「定时任务 + SQLite 持久化」改动位于仓库 `main`，可直接克隆运行或升级现有部署的 `monitor.py` / `monitor.html` 等文件。）

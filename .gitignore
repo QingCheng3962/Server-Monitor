@@ -4,6 +4,10 @@ logs/
 apps.json
 state.json
 pins.json
+*.migrated
+monitor.db
+monitor.db-wal
+monitor.db-shm
 *.url
 dist/
 _e2e_shots/
