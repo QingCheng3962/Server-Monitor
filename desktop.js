@@ -66,6 +66,7 @@
       opts.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
     }
     return fetch(url, opts).then(function (r) {
+      if (r.status === 401) { try { location.reload(); } catch (e) { /* ignore */ } }
       return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; }).then(function (d) {
         if (!r.ok && d && d.ok !== false && d.error === undefined) d = { ok: false, error: 'HTTP ' + r.status };
         if (!r.ok) { var err = new Error((d && d.error) || ('HTTP ' + r.status)); err.data = d; throw err; }
@@ -2182,12 +2183,52 @@
         '<button class="dt-btn" data-act="lock">🔒 锁定屏幕</button>' +
         '<button class="dt-btn danger" data-act="logout">⏻ 退出登录</button>' +
         '</div></div>' +
+        '<div class="dt-set-section"><h4>访问密码</h4>' +
+        '<div class="dt-auth">' +
+        '<div class="dt-auth-info" data-role="authInfo">正在读取…</div>' +
+        '<div data-role="authForm">' +
+        '<input class="dt-input" data-role="authCur" type="password" placeholder="当前密码（未启用密码时可留空）" autocomplete="off">' +
+        '<input class="dt-input" data-role="authNew" type="password" placeholder="新密码（至少 4 位）" autocomplete="new-password">' +
+        '<input class="dt-input" data-role="authNew2" type="password" placeholder="确认新密码" autocomplete="new-password">' +
+        '<div class="dt-auth-btns">' +
+        '<button class="dt-btn primary" data-act="authSet">设置自定义密码</button>' +
+        '<button class="dt-btn" data-act="authClear">恢复使用系统密码</button>' +
+        '</div>' +
+        '<div class="dt-auth-msg" data-role="authMsg"></div>' +
+        '</div>' +
+        '</div></div>' +
         '<div class="dt-set-section"><h4>其他</h4><div style="display:flex;gap:8px;flex-wrap:wrap">' +
         '<button class="dt-btn" data-act="reset">恢复默认设置</button>' +
         '<span style="font-size:11.5px;color:var(--d-muted);align-self:center">Server Monitor v' + esc(session.version || '0.3.0') + ' · 虚拟桌面</span>' +
         '</div></div>' +
         '</div>';
       win.body.firstChild.addEventListener('click', onClick);
+      refreshAuth();
+    }
+    function refreshAuth() {
+      api('/api/auth/state').then(function (st) {
+        var box = $('[data-role="authInfo"]', win.body);
+        if (!box) return;
+        var html;
+        if (st.source === 'env') {
+          html = '当前登录密码由环境变量 <b>MONITOR_PASSWORD</b> 指定，无法在面板内修改。';
+        } else if (st.mode === 'custom') {
+          html = '当前使用<b>自定义访问密码</b>。修改需填写当前密码，新密码至少 4 位。';
+        } else if (st.enabled) {
+          html = '当前使用系统用户 <b>' + esc(st.user || '') + '</b> 的密码登录。也可在下方设置单独的自定义密码。';
+        } else {
+          html = '当前未启用登录密码（' + esc(st.hint || '系统用户没有设置密码') + '）。可在下方设置自定义访问密码。';
+        }
+        box.innerHTML = html;
+        var form = $('[data-role="authForm"]', win.body);
+        if (form) form.classList.toggle('dt-hidden', st.source === 'env');
+      }).catch(function () { /* ignore */ });
+    }
+    function authMsg(text, isErr) {
+      var m = $('[data-role="authMsg"]', win.body);
+      if (!m) return;
+      m.textContent = text || '';
+      m.className = 'dt-auth-msg' + (isErr ? ' err' : '');
     }
     function onClick(e) {
       var t = e.target.closest('[data-theme],[data-accent],[data-wall],[data-act]');
@@ -2197,6 +2238,32 @@
       else if (t.dataset.wall !== undefined) { setSettings({ wallpaper: Number(t.dataset.wall) }); render(); }
       else if (t.dataset.act === 'lock') lockScreen();
       else if (t.dataset.act === 'logout') logout();
+      else if (t.dataset.act === 'authSet') {
+        var cur = $('[data-role="authCur"]', win.body).value;
+        var np = $('[data-role="authNew"]', win.body).value;
+        var np2 = $('[data-role="authNew2"]', win.body).value;
+        if (np.length < 4) { authMsg('新密码至少 4 位', true); return; }
+        if (np !== np2) { authMsg('两次输入的新密码不一致', true); return; }
+        authMsg('正在保存…', false);
+        api('/api/auth/password', { method: 'POST', body: { current: cur, 'new': np } }).then(function (d) {
+          toast(d.message || '已设置自定义访问密码');
+          render();
+        }).catch(function (err) {
+          authMsg((err && err.message) || '设置失败', true);
+        });
+      }
+      else if (t.dataset.act === 'authClear') {
+        var cur2 = $('[data-role="authCur"]', win.body).value;
+        confirmDlg('恢复使用系统密码', '将清除自定义访问密码，之后使用系统用户的密码登录（若系统用户没有设置密码，则不再需要登录）。继续？', '确认清除').then(function (ok) {
+          if (!ok) return;
+          api('/api/auth/password/clear', { method: 'POST', body: { current: cur2 } }).then(function (d) {
+            toast(d.message || '已清除自定义密码');
+            render();
+          }).catch(function (err) {
+            authMsg((err && err.message) || '操作失败', true);
+          });
+        });
+      }
       else if (t.dataset.act === 'reset') {
         confirmDlg('恢复默认设置', '将外观设置恢复为默认（不影响文件与系统），继续？', '恢复默认').then(function (ok) {
           if (!ok) return;

@@ -542,6 +542,7 @@ body.tab-remote #toast{display:none}
   }
   function api(path, opts){
     return fetch(path, opts || {}).then(function(res){
+      if (res.status === 401) { try { location.reload(); } catch (e) {} }
       return res.json().catch(function(){ return {}; }).then(function(data){
         if (!res.ok && data && data.error) throw new Error(data.error);
         if (res.ok === false && data && data.error) throw new Error(data.error);

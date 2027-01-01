@@ -29,10 +29,11 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
+import auth
 import desktop_api
 import remote_desktop
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 if IS_WIN:
@@ -57,7 +58,9 @@ PINS_FILE = os.path.join(BASE, "pins.json")
 DB_FILE = os.path.join(BASE, "monitor.db")
 # 旧版 JSON 持久化文件：仅用于首次启动时迁移进 monitor.db，迁移后改名为 *.migrated
 HTML_FILE = os.path.join(BASE, "monitor.html")
+LOGIN_FILE = os.path.join(BASE, "login.html")
 os.makedirs(LOG_DIR, exist_ok=True)
+auth.init(BASE)
 
 HOST = os.environ.get("MONITOR_HOST", "0.0.0.0")
 PORT = int(os.environ.get("MONITOR_PORT", "8899"))
@@ -2114,20 +2117,78 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         logging.info("%s %s", self.address_string(), fmt % args)
 
-    def _send(self, data, ctype, code=200):
+    def _send(self, data, ctype, code=200, headers=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         try:
             self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
-    def _json(self, obj, code=200):
+    def _json(self, obj, code=200, headers=None):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self._send(data, "application/json; charset=utf-8", code)
+        self._send(data, "application/json; charset=utf-8", code, headers)
+
+    # ------------------------------ 访问密码 ------------------------------
+    def _authed(self):
+        try:
+            cookie = self.headers.get("Cookie") or ""
+        except Exception:
+            cookie = ""
+        for part in cookie.split(";"):
+            k, sep, v = part.strip().partition("=")
+            if sep and k == auth.COOKIE_NAME:
+                if auth.check_cookie(v.strip()):
+                    return True
+        return False
+
+    def _login_page(self):
+        try:
+            with open(LOGIN_FILE, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            self._send(b"login.html missing", "text/plain; charset=utf-8", 500)
+            return
+        self._send(data, "text/html; charset=utf-8")
+
+    def _auth_state(self):
+        st = auth.state()
+        st["authed"] = (not st.get("enabled")) or self._authed()
+        st["ok"] = True
+        return st
+
+    def _guard(self, path):
+        """未登录时拦截：API/WS 返回 401，页面返回登录页。返回 True 表示已响应。"""
+        if self._authed() or not auth.enabled():
+            return False
+        if path.startswith("/api/") or path.startswith("/ws/"):
+            self._json({"ok": False, "auth": True, "error": "需要登录"}, 401)
+        else:
+            self._login_page()
+        return True
+
+    def _auth_login(self, body):
+        ip = (self.client_address or ["?"])[0]
+        allowed, wait = auth.throttle_check(ip)
+        if not allowed:
+            return self._json({"ok": False, "error": "尝试次数过多，请 %d 秒后再试" % wait}, 429)
+        password = body.get("password")
+        if auth.verify(password):
+            auth.throttle_ok(ip)
+            return self._json({"ok": True}, 200,
+                              {"Set-Cookie": auth.cookie_header(auth.make_cookie())})
+        auth.throttle_fail(ip)
+        time.sleep(0.35)
+        return self._json({"ok": False, "error": "密码不正确"}, 401)
+
+    def _auth_logout(self):
+        return self._json({"ok": True}, 200,
+                          {"Set-Cookie": auth.cookie_header(clear=True)})
 
     def _html(self):
         try:
@@ -2137,6 +2198,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(b"monitor.html missing", "text/plain; charset=utf-8", 500)
             return
         self._send(data, "text/html; charset=utf-8")
+
+    def _redirect(self, location):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
     def _body(self):
         try:
@@ -2175,10 +2243,18 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = parse_qs(parsed.query)
         try:
-            if path in ("/", "/index.html"):
-                return self._html()
+            if path == "/login":
+                if auth.enabled() and self._authed():
+                    return self._redirect("/")
+                return self._login_page()
+            if path == "/api/auth/state":
+                return self._json(self._auth_state())
             if path == "/favicon.ico":
                 return self._send(b"", "image/x-icon", 204)
+            if self._guard(path):
+                return
+            if path in ("/", "/index.html"):
+                return self._html()
             if path == "/api/status":
                 with LOCK:
                     pm = proc_map()
@@ -2298,6 +2374,22 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         body = {} if path == "/api/files/upload" else self._body()
         try:
+            if path == "/api/auth/login":
+                return self._auth_login(body)
+            if path == "/api/auth/logout":
+                return self._auth_logout()
+            if self._guard(path):
+                return
+            if path == "/api/auth/password":
+                ok, msg = auth.set_custom_password(body.get("current"), body.get("new"))
+                if not ok:
+                    return self._json({"ok": False, "error": msg}, 400)
+                return self._json({"ok": True, "message": msg, "state": self._auth_state()})
+            if path == "/api/auth/password/clear":
+                ok, msg = auth.clear_custom_password(body.get("current"))
+                if not ok:
+                    return self._json({"ok": False, "error": msg}, 400)
+                return self._json({"ok": True, "message": msg, "state": self._auth_state()})
             if path == "/api/files/upload":
                 raw = self._raw_body()
                 res = desktop_api.files_upload((qs.get("dir") or [""])[0],
@@ -2395,6 +2487,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         body = self._body()
         try:
+            if self._guard(path):
+                return
             m = re.fullmatch(r"/api/tasks/([0-9a-f]{4,32})", path)
             if m:
                 ok, msg, task = update_task(m.group(1), body)
@@ -2411,6 +2505,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         try:
+            if self._guard(path):
+                return
             m = re.fullmatch(r"/api/apps/([0-9a-f]{4,32})", path)
             if m:
                 ok, msg = delete_app(m.group(1))

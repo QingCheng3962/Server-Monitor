@@ -11,3 +11,4 @@ monitor.db-shm
 *.url
 dist/
 _e2e_shots/
+auth.json

@@ -11,7 +11,7 @@
     MetaLeft:1, MetaRight:1
   };
   var QUALITY_OPTS = [['0.35','流畅 35%'],['0.5','标准 50%'],['0.65','清晰 65%'],['0.8','高清 80%'],['1','原始 100%']];
-  var FPS_OPTS = [['4','4 fps'],['8','8 fps'],['12','12 fps'],['20','20 fps']];
+  var FPS_OPTS = [['6','6 fps'],['10','10 fps'],['15','15 fps'],['24','24 fps'],['30','30 fps']];
   var OV_ICON = {
     error: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.2v.3"/></svg>',
     idle: '<svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="12.5" rx="2"/><path d="M8 20.5h8M12 16.5v4"/></svg>'
@@ -20,7 +20,7 @@
   var S = {
     inited: false, active: false, ws: null, connected: false,
     info: null, viewOk: false, controlAvail: false, controlling: false,
-    monitors: [], monitor: 0, scale: 0.5, fps: 8, quality: 72, fit: true,
+    monitors: [], monitor: 0, scale: 0.5, fps: 15, quality: 70, fit: true,
     prefsLoaded: false, monitorPref: false,
     pendingMeta: null, decoding: false, queued: null,
     overlayKind: null, gotFrame: false, metaW: 0, metaH: 0,
@@ -696,7 +696,7 @@
       if (S.controlling) focusIme();
     });
     els.fps.addEventListener('change', function(){
-      S.fps = parseInt(els.fps.value, 10) || 8;
+      S.fps = parseInt(els.fps.value, 10) || 15;
       savePrefs();
       sendConfig();
       if (S.controlling) focusIme();
